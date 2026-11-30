@@ -23,6 +23,11 @@ PROJECT = "kuchenpferd-org/detonation-megatron"
 BASE_TASKS = ["arc_e", "arc_c", "hswag", "piqa", "wino", "sciq", "boolq", "obqa", "lambada"]
 SFT_TASKS = BASE_TASKS + ["mmlu", "gsm8k", "ifeval"]
 SECTIONS = [
+    ("olmo2-7b-socket-sgd-8n-20261127",
+     "Throttled network, demo and random on sign + SGD (7B, 8 nodes, TCP)",
+     "The socket experiment rerun with demo and random on plain SGD after the sign step "
+     "(lr 3e-4), the best setting in the ablation. Compare runs at equal training time.",
+     BASE_TASKS),
     ("olmo2-7b-ablation-2n-20261124", "Sign step and optimizer ablation (7B, 2 nodes, 3k steps)",
      "Pretraining from scratch, synchronous replication only. -nosign: AdamW on the "
      "replicated gradient itself; -sgd: plain SGD on the sign (the reference DeMo update). "
@@ -39,6 +44,8 @@ SECTIONS = [
      "MC avg 68.2, IFEval 18.8; AllenAI's OLMo-2 7B SFT MC avg 71.8, IFEval 61.6.",
      SFT_TASKS),
 ]
+# Groups whose runs log perf/train_hours, for a loss vs wall-clock plot.
+WALLCLOCK_GROUPS = {"olmo2-7b-socket-sgd-8n-20261127"}
 # Runs kept out of the plots: superseded variants and incomplete attempts.
 EXCLUDED_TAGS = ["adaptive-v1", "partial", "superseded", "eval-only"]
 
@@ -54,7 +61,7 @@ HUES = {
 def run_color(name: str) -> str:
     sync, async_, nosign, sgd = HUES.get(name.split("-")[0], HUES["none"])
     if "-sgd" in name:
-        return sgd
+        return async_ if "async" in name else sgd
     if "nosign" in name:
         return nosign
     if "async" in name or "delayed" in name:
@@ -117,6 +124,9 @@ def section_blocks(group, heading, description, tasks, runs):
         ),
         wr.LinePlot(title="Validation loss", x="Step", y=["val/loss"]),
     ]
+    if group in WALLCLOCK_GROUPS:
+        panels.append(wr.LinePlot(title="Validation loss vs training time (hours)",
+                                  x="perf/train_hours", y=["val/loss"]))
     return [
         wr.H2(text=heading),
         wr.P(text=f"{description} wandb group: {group}."),

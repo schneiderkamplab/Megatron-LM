@@ -5,6 +5,7 @@
 #   EXPERIMENT=sft       pretrained OLMo-2-1124-7B on the Tulu 3 mixture, 2 nodes, 2k steps
 #   EXPERIMENT=socket    from scratch on Dolma, 8 nodes, inter-node traffic over TCP
 #   EXPERIMENT=ablation  pretrain for 3k steps: sign step and optimizer variants
+#   EXPERIMENT=socket-sgd  socket, with demo and random on plain SGD after the sign
 #
 #   EXPERIMENT=pretrain tests/detonation_benchmarks/submit_7b.sh
 #
@@ -15,7 +16,7 @@
 
 set -euo pipefail
 
-EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket or ablation}
+EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd or ablation}
 PARTITION=${PARTITION:-standard-g}
 MODEL=allenai/OLMo-2-1124-7B
 WANDB_ENTITY=${WANDB_ENTITY:-kuchenpferd-org}
@@ -35,10 +36,11 @@ case "$EXPERIMENT" in
         BASE="$BASE --val-tokens $VAL_TOKENS --train-iters 2000 --lr ${SFT_LR:-1e-5}"
         BASE="$BASE --warmup-frac 0.03 --eval-interval 100"
         ;;
-    socket)
+    socket|socket-sgd)
         NODES=8 TIME=40:00:00 SUITE=base EXPORT_EXTRA=",NCCL_NET=Socket"
         BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
         BASE="$BASE --local-metrics"
+        RESUMABLE=1
         ;;
     ablation)
         # Sign step and optimizer ablation: the pretrain setting shortened to 3k steps.
@@ -65,6 +67,7 @@ BASE="$BASE --seed 0 --wandb-entity $WANDB_ENTITY --wandb-group $GROUP"
 WAIT_MS=${WAIT_MS:-0}
 WSUFFIX=""
 [ "$WAIT_MS" = "0" ] || WSUFFIX="-w$WAIT_MS"
+# Demo and random with the sign train with plain SGD (train_lm.py's default).
 DEMO="--strategy demo --topk 1 --chunk 32 --sign"
 RAND="--strategy random --rate 0.0625 --sign"
 FULL="--strategy full --sign"
@@ -82,20 +85,36 @@ if [ "$EXPERIMENT" = ablation ]; then
     # Synchronous only. -nosign: AdamW on the replicated gradient itself.
     # -sgd: plain SGD (no momentum) on the sign, the reference DeMo/DeToNATION
     # update, where the replicator's decaying residual is the only momentum.
+    # SGD is now train_lm.py's default for demo and random with the sign, so
+    # their AdamW rows name it explicitly.
     SGD="--optimizer sgd"
+    ADAMW="--optimizer adamw"
     RUNS=(
         "none|--strategy none|baseline"
         "full-sync|$FULL --max-delay 0|sync sign adamw"
         "full-sync-nosign|--strategy full --max-delay 0|sync nosign adamw sanity"
-        "demo-sync|$DEMO --max-delay 0|sync sign adamw"
+        "demo-sync|$DEMO --max-delay 0 $ADAMW|sync sign adamw"
         "demo-sync-nosign|${DEMO% --sign} --max-delay 0|sync nosign adamw"
-        "random-sync|$RAND --max-delay 0|sync sign adamw"
+        "random-sync|$RAND --max-delay 0 $ADAMW|sync sign adamw"
         "random-sync-nosign|${RAND% --sign} --max-delay 0|sync nosign adamw"
         "full-sync-sgd-lr3e-4|$FULL --max-delay 0 $SGD --lr 3e-4|sync sign sgd"
         "demo-sync-sgd-lr1e-4|$DEMO --max-delay 0 $SGD --lr 1e-4|sync sign sgd"
         "demo-sync-sgd-lr3e-4|$DEMO --max-delay 0 $SGD --lr 3e-4|sync sign sgd"
         "demo-sync-sgd-lr1e-3|$DEMO --max-delay 0 $SGD --lr 1e-3|sync sign sgd"
         "random-sync-sgd-lr3e-4|$RAND --max-delay 0 $SGD --lr 3e-4|sync sign sgd"
+    )
+fi
+if [ "$EXPERIMENT" = socket-sgd ]; then
+    # The socket experiment with demo and random on plain SGD after the sign,
+    # the best setting in the ablation. Full is left out: it sends as much as
+    # none, so it cannot be faster, and without the sign it equals none.
+    SGD="--optimizer sgd --lr 3e-4"
+    RUNS=(
+        "none|--strategy none|baseline"
+        "demo-sync-sgd|$DEMO --max-delay 0 $SGD|sync sign sgd"
+        "demo-async-sgd$WSUFFIX|$DEMO --wait-ms $WAIT_MS $SGD|async sign sgd"
+        "random-sync-sgd|$RAND --max-delay 0 $SGD|sync sign sgd"
+        "random-async-sgd$WSUFFIX|$RAND --wait-ms $WAIT_MS $SGD|async sign sgd"
     )
 fi
 
@@ -106,6 +125,8 @@ for run in "${RUNS[@]}"; do
     [[ "$name" =~ ${ONLY:-.} ]] || continue
     ckpt="$CKPT_ROOT/$name"
     args="$BASE $flags --save-dir $ckpt --wandb-name $name"
+    # Long runs checkpoint every 1000 steps; resubmitting the same job resumes.
+    [ "${RESUMABLE:-0}" = 1 ] && args="$args --ckpt-dir $ckpt-train"
     args="$args --wandb-tags olmo2-7b $EXPERIMENT $tag ${EXTRA_ARGS:-}"
     train=$(sbatch --parsable --partition="$PARTITION" --nodes="$NODES" --time="$TIME" \
         --job-name="7b-$EXPERIMENT-$name" --output="$LOG_DIR/%x-%j.out" \

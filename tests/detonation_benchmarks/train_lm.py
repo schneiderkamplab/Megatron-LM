@@ -43,7 +43,9 @@ def parse_args():
     p.add_argument("--seq-length", type=int, default=2048)
     p.add_argument("--micro-batch-size", type=int, default=1)
     p.add_argument("--train-iters", type=int, default=5000)
-    p.add_argument("--optimizer", choices=("adamw", "sgd"), default="adamw")
+    p.add_argument("--optimizer", choices=("adamw", "sgd"), default=None,
+                   help="default: plain SGD for demo and random with --sign (the replicator's "
+                        "decaying residual is the momentum, as in DeMo), AdamW otherwise")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--min-lr-frac", type=float, default=0.0)
     p.add_argument("--warmup-frac", type=float, default=0.04)
@@ -87,7 +89,12 @@ def parse_args():
     p.add_argument("--wandb-group", default=None)
     p.add_argument("--wandb-name", default=None)
     p.add_argument("--wandb-tags", nargs="*", default=None)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.optimizer is None:
+        # AdamW on top of the sign and the residual momentum trains far worse
+        # (7B ablation, olmo2-7b-ablation-2n-20261124).
+        args.optimizer = "sgd" if args.sign and args.strategy in ("demo", "random") else "adamw"
+    return args
 
 
 def build_hybrid_mesh(world_size: int, gpus_per_node: int):
@@ -444,6 +451,9 @@ def main():
                 "train/lr": lr_at(step, args),
                 "train/tokens": (step + 1) * tokens_per_step,
                 "perf/step_time_sec": step_time,
+                # Training time so far, without evaluation and checkpointing: the
+                # x-axis for comparing runs at equal wall-clock time.
+                "perf/train_hours": sum(step_times) * args.log_interval / 3600,
                 "perf/tokens_per_sec": tokens_per_step / step_time,
                 "perf/max_mem_gb": torch.cuda.max_memory_allocated() / 2**30,
             }, step + 1)
