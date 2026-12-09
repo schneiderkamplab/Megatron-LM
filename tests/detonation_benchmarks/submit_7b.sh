@@ -6,6 +6,15 @@
 #   EXPERIMENT=socket    from scratch on Dolma, 8 nodes, inter-node traffic over TCP
 #   EXPERIMENT=ablation  pretrain for 3k steps: sign step and optimizer variants
 #   EXPERIMENT=socket-sgd  socket, with demo and random on plain SGD after the sign
+#   EXPERIMENT=sft-socket  SFT on the full Tulu 3 mixture, 8 nodes over TCP, one epoch
+#   EXPERIMENT=pretrain-socket-12h  socket pretraining for 12 h of training time each
+#   EXPERIMENT=sft-socket-4h  sft-socket for 4 h of training time each
+#   EXPERIMENT=delay     pretrain with simulated delays: every bucket's result is
+#                        applied a sampled number of steps late (no network effect)
+#
+# Time-limited runs stop after the given training time (step time, without
+# evaluation and checkpointing) and schedule the learning rate over that time,
+# so every method gets a complete warmup and decay.
 #
 #   EXPERIMENT=pretrain tests/detonation_benchmarks/submit_7b.sh
 #
@@ -16,16 +25,18 @@
 
 set -euo pipefail
 
-EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd or ablation}
+EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd, ablation, sft-socket, pretrain-socket-12h, sft-socket-4h or delay}
 PARTITION=${PARTITION:-standard-g}
 MODEL=allenai/OLMo-2-1124-7B
 WANDB_ENTITY=${WANDB_ENTITY:-kuchenpferd-org}
 DOLMA=/scratch/project_465002606/frommoge/data/dolma_v1_6_sample/dolma_v1_6_sample_olmo2.bin
 TULU=/scratch/project_465002606/frommoge/data/tulu3_sft/tulu3_olmo2
+# The whole mixture, for the 8-node SFT runs (prepare_sft.py --examples -1).
+TULU_FULL=/scratch/project_465002606/frommoge/data/tulu3_sft/tulu3_olmo2_full
 EXPORT_EXTRA=""
 
 case "$EXPERIMENT" in
-    pretrain)
+    pretrain|delay)
         NODES=2 TIME=14:00:00 SUITE=base
         BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
         ;;
@@ -41,6 +52,26 @@ case "$EXPERIMENT" in
         BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
         BASE="$BASE --local-metrics"
         RESUMABLE=1
+        ;;
+    pretrain-socket-12h)
+        NODES=8 TIME=15:00:00 SUITE=base EXPORT_EXTRA=",NCCL_NET=Socket" RESUMABLE=1
+        BASE="--model $MODEL --data $DOLMA --train-iters 1000000 --time-budget-hours 12"
+        BASE="$BASE --lr 3e-4 --warmup-frac 0.04 --local-metrics"
+        ;;
+    sft-socket|sft-socket-4h)
+        NODES=8 SUITE=sft EXPORT_EXTRA=",NCCL_NET=Socket" RESUMABLE=1
+        read -r VAL_TOKENS TRAIN_TOKENS < <(python3 -c "import json; m = json.load(open('$TULU_FULL.json')); print(m['val_tokens'], m['tokens'] - m['val_tokens'])")
+        BASE="--model $MODEL --init-pretrained --data $TULU_FULL.bin --loss-mask $TULU_FULL.mask"
+        BASE="$BASE --val-tokens $VAL_TOKENS --lr ${SFT_LR:-1e-5} --warmup-frac 0.03"
+        BASE="$BASE --eval-interval 100 --local-metrics"
+        if [ "$EXPERIMENT" = sft-socket ]; then
+            # One epoch of the training tokens (2048-token sequences, one per GPU).
+            TIME=14:00:00
+            BASE="$BASE --train-iters $((TRAIN_TOKENS / (NODES * 8 * 2048)))"
+        else
+            TIME=6:00:00
+            BASE="$BASE --train-iters 1000000 --time-budget-hours 4"
+        fi
         ;;
     ablation)
         # Sign step and optimizer ablation: the pretrain setting shortened to 3k steps.
@@ -117,6 +148,46 @@ if [ "$EXPERIMENT" = socket-sgd ]; then
         "random-async-sgd$WSUFFIX|$RAND --wait-ms $WAIT_MS $SGD|async sign sgd"
     )
 fi
+if [[ "$EXPERIMENT" =~ ^(sft-socket|pretrain-socket-12h|sft-socket-4h)$ ]]; then
+    # Demo and random on plain SGD after the sign (the default).
+    RUNS=(
+        "none|--strategy none|baseline"
+        "demo-sync|$DEMO --max-delay 0|sync"
+        "demo-async$WSUFFIX|$DEMO --wait-ms $WAIT_MS|async"
+        "random-sync|$RAND --max-delay 0|sync"
+        "random-async$WSUFFIX|$RAND --wait-ms $WAIT_MS|async"
+    )
+fi
+if [ "$EXPERIMENT" = delay ]; then
+    # Stale updates without a slow network: each method replicates synchronously
+    # and every bucket's result is applied a number of steps late drawn from a
+    # distribution (replicators/delayed.py). full has no sign step and uses
+    # AdamW, so it equals none apart from the delays: the effect of staleness
+    # alone. The zero-delay runs are none, demo-sync and random-sync of the
+    # pretrain experiment, which uses the same settings.
+    #   fixed:d  every result d steps late
+    #   mix      independently per bucket and step: 50% on time, 25% 1 step,
+    #            15% 2 steps, 10% 3 steps late (mean 0.85 steps)
+    #   bursty   congestion episodes shared by all buckets (enter with p 0.1,
+    #            leave with p 0.15: congested 40% of steps, about 7 steps at a
+    #            time); normal steps 95% on time and 5% 1 step late, congested
+    #            steps 10/20/30/40% 0/1/2/3 steps late (mean 0.83 steps)
+    DELAYS=(
+        "fixed1|fixed:1"
+        "fixed2|fixed:2"
+        "fixed3|fixed:3"
+        "mix|mix:0.5,0.25,0.15,0.1"
+        "bursty|bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4"
+    )
+    RUNS=()
+    for method in "full|--strategy full" "demo|$DEMO" "random|$RAND"; do
+        IFS="|" read -r mname mflags <<< "$method"
+        for delay in "${DELAYS[@]}"; do
+            IFS="|" read -r dname dspec <<< "$delay"
+            RUNS+=("$mname-$dname|$mflags --simulated-delay $dspec|simulated-delay $dname")
+        done
+    done
+fi
 
 mkdir -p "$LOG_DIR" "$WANDB_DIR" "$CKPT_ROOT"
 JOBS_FILE=${JOBS_FILE:-$LOG_DIR/jobs.txt}
@@ -128,9 +199,11 @@ for run in "${RUNS[@]}"; do
     # Long runs checkpoint every 1000 steps; resubmitting the same job resumes.
     [ "${RESUMABLE:-0}" = 1 ] && args="$args --ckpt-dir $ckpt-train"
     args="$args --wandb-tags olmo2-7b $EXPERIMENT $tag ${EXTRA_ARGS:-}"
-    train=$(sbatch --parsable --partition="$PARTITION" --nodes="$NODES" --time="$TIME" \
-        --job-name="7b-$EXPERIMENT-$name" --output="$LOG_DIR/%x-%j.out" \
-        --export="ALL,WANDB_DIR=$WANDB_DIR,SCRIPT=tests/detonation_benchmarks/train_lm.py,ARGS=$args$EXPORT_EXTRA" \
+    # ARGS goes through the environment: --export splits its list at commas,
+    # which would cut arguments such as --simulated-delay mix:0.5,0.25,...
+    train=$(ARGS="$args" sbatch --parsable --partition="$PARTITION" --nodes="$NODES" \
+        --time="$TIME" --job-name="7b-$EXPERIMENT-$name" --output="$LOG_DIR/%x-%j.out" \
+        --export="ALL,WANDB_DIR=$WANDB_DIR,SCRIPT=tests/detonation_benchmarks/train_lm.py$EXPORT_EXTRA" \
         tests/detonation_benchmarks/lumi_torchrun.sbatch)
     eval=$(sbatch --parsable --partition="$PARTITION" --dependency="afterok:$train" \
         --time=5:00:00 --job-name="7b-eval-$EXPERIMENT-$name" --output="$LOG_DIR/%x-%j.out" \

@@ -42,6 +42,7 @@ RUNS=(
 mkdir -p "$LOG_DIR" "$WANDB_DIR"
 for run in "${RUNS[@]}"; do
     IFS="|" read -r name flags tag <<< "$run"
+    [[ "$name" =~ ${ONLY:-.} ]] || continue  # e.g. ONLY=^random to rerun a subset
     args="$BASE $flags --wandb-name $name --wandb-tags paper-repro olmo2-1b $tag"
     args="$args ${EXTRA_ARGS:-}"
     job=$(sbatch --parsable --partition="$PARTITION" --nodes="$NODES" --time="$TIME" \

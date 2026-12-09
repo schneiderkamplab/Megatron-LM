@@ -47,6 +47,11 @@ def parse_args():
                    help="default: plain SGD for demo and random with --sign (the replicator's "
                         "decaying residual is the momentum, as in DeMo), AdamW otherwise")
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--time-budget-hours", type=float, default=None,
+                   help="train for this much training time (step time, without evaluation "
+                        "and checkpointing) instead of a fixed number of steps; warmup and "
+                        "cosine decay follow the fraction of the budget used, and "
+                        "--train-iters becomes an upper bound")
     p.add_argument("--min-lr-frac", type=float, default=0.0)
     p.add_argument("--warmup-frac", type=float, default=0.04)
     p.add_argument("--weight-decay", type=float, default=0.0)
@@ -66,6 +71,12 @@ def parse_args():
                         "gradients are ready apply in that step, waiting up to this many "
                         "ms for the rest (0, the default: no waiting); negative gives the "
                         "delayed mode (every result one step late)")
+    p.add_argument("--simulated-delay", default=None,
+                   help="full/demo/random: replicate synchronously but apply each bucket's "
+                        "result a number of steps late drawn from this distribution, e.g. "
+                        "fixed:2, mix:0.5,0.25,0.15,0.1 or "
+                        "bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4 (see "
+                        "replicators/delayed.py); isolates stale updates from the network")
     p.add_argument("--profile-steps", type=int, nargs=2, default=None, metavar=("START", "STOP"),
                    help="on rank 0, record communication bytes and a profiler trace for "
                         "steps [START, STOP) and write a summary to --profile-dir")
@@ -294,6 +305,45 @@ def lr_at(step: int, args) -> float:
     return args.lr * (args.min_lr_frac + (1.0 - args.min_lr_frac) * cosine)
 
 
+def report_bucket_delays(model, wandb_run):
+    """Summarize how replication results landed per bucket (rank 0's view):
+    the share of gradient elements by delay, and the buckets that were mostly
+    late, with the parameters they hold."""
+    buffer = model.param_and_grad_buffer
+    by_kind, total_numel, mostly_late = {}, 0, []
+    for bucket_id, counts in sorted(model.replicator.bucket_stats().items()):
+        group = buffer.parameter_groups[bucket_id]
+        # This rank's gradient shard of the bucket, as the replicator sees it.
+        gbuf = group.hsdp_gbuf if group.hsdp_gbuf is not None else group.main_grad_buffer
+        numel = gbuf.data.numel()
+        results = sum(counts.values())
+        total_numel += numel
+        for kind, n in counts.items():
+            by_kind[kind] = by_kind.get(kind, 0) + numel * n / results
+        late = 1 - counts.get("fresh", 0) / results
+        if late > 0.5:
+            names = [model.param_to_name.get(p, "?") for p in group.params]
+            mostly_late.append(f"bucket {bucket_id}: {late:.0%} late, {numel / 1e6:.0f}M gradient elements per rank, "
+                               f"{len(names)} tensors ({names[0]} .. {names[-1]})")
+    for kind, weighted in by_kind.items():
+        wandb_run.summary[f"repl_total/{kind}_param_frac"] = weighted / total_numel
+    wandb_run.summary["repl_total/mostly_late_buckets"] = "; ".join(mostly_late) or "none"
+    print("replication delays by parameter share: "
+          + ", ".join(f"{k} {v / total_numel:.3f}" for k, v in sorted(by_kind.items())), flush=True)
+    for line in mostly_late:
+        print("  mostly late: " + line, flush=True)
+
+
+def lr_at_fraction(frac: float, args) -> float:
+    """Learning rate at a fraction of the training time budget: linear warmup
+    over warmup_frac of the budget, then cosine decay to the end of it."""
+    if frac < args.warmup_frac:
+        return args.lr * frac / args.warmup_frac
+    progress = min(1.0, (frac - args.warmup_frac) / max(1e-9, 1.0 - args.warmup_frac))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return args.lr * (args.min_lr_frac + (1.0 - args.min_lr_frac) * cosine)
+
+
 def main():
     args = parse_args()
     rank = int(os.environ["RANK"])
@@ -339,6 +389,7 @@ def main():
         replication_max_delay=args.max_delay,
         replication_wait_ms=args.wait_ms if args.wait_ms >= 0 else None,
         replication_sign=args.sign,
+        replication_simulated_delay=args.simulated_delay,
     )
 
     if args.optimizer == "adamw":
@@ -408,6 +459,13 @@ def main():
     window_start = time.time()
     step_times = resumed["step_times"] if resumed else []
     train_losses = resumed["train_losses"] if resumed else []
+    # With a time budget, the learning rate follows the training time used so
+    # far. Every rank must use the same rate, so the time is synchronized (the
+    # slowest rank's) at each log step and the rate is held between them.
+    budget_s = args.time_budget_hours * 3600 if args.time_budget_hours else None
+    trained_s = sum(step_times) * args.log_interval
+    repl_totals = {}
+    final_step = args.train_iters
     for step in range(start_step, args.train_iters):
         if step % args.eval_interval == 0:
             eval_start = time.time()
@@ -419,8 +477,9 @@ def main():
 
         if profiler is not None:
             profiler.step_begin(step)
+        lr = lr_at(step, args) if budget_s is None else lr_at_fraction(trained_s / budget_s, args)
         for group in optimizer.param_groups:
-            group["lr"] = lr_at(step, args)
+            group["lr"] = lr
         input_ids, labels = data.train_batch(step, rank, args.micro_batch_size, args.seed)
         loss = lm_loss(model, input_ids.to(device), labels.to(device))
         loss.backward()
@@ -444,11 +503,16 @@ def main():
             train_losses.append(train_loss)
             # How replication results landed on this rank (asynchronous replicators).
             repl_stats = model.replicator.pop_stats() if model.replicator is not None else {}
+            for k, v in repl_stats.items():
+                repl_totals[k] = repl_totals.get(k, 0) + v
             applied = sum(repl_stats.values())
             log({
                 **{f"repl/{k}_frac": v / applied for k, v in repl_stats.items() if applied},
+                **({"repl/mean_delay": sum(int(k[5:]) * v for k, v in repl_stats.items()
+                                           if k.startswith("late_")) / applied}
+                   if applied else {}),
                 "train/loss": train_loss,
-                "train/lr": lr_at(step, args),
+                "train/lr": lr,
                 "train/tokens": (step + 1) * tokens_per_step,
                 "perf/step_time_sec": step_time,
                 # Training time so far, without evaluation and checkpointing: the
@@ -459,7 +523,18 @@ def main():
             }, step + 1)
             if rank == 0:
                 print(f"step {step + 1:6d}  loss {train_loss:.4f}  "
-                      f"{step_time:.3f}s/step  lr {lr_at(step, args):.2e}", flush=True)
+                      f"{step_time:.3f}s/step  lr {lr:.2e}", flush=True)
+            if budget_s is not None:
+                elapsed = torch.tensor([sum(step_times) * args.log_interval],
+                                       dtype=torch.float64, device=device)
+                dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+                trained_s = elapsed.item()
+                if trained_s >= budget_s:
+                    final_step = step + 1
+                    if rank == 0:
+                        print(f"time budget of {args.time_budget_hours} h used up after "
+                              f"{final_step} steps", flush=True)
+                    break
 
         if (args.ckpt_dir and (step + 1) % args.ckpt_interval == 0
                 and step + 1 < args.train_iters):
@@ -471,7 +546,7 @@ def main():
             window_start += time.time() - ckpt_start  # Keep checkpointing out of step times.
 
     val_loss = evaluate(model, data, args, metric_rank, metric_size, device, metric_group)
-    log({"val/loss": val_loss}, args.train_iters)
+    log({"val/loss": val_loss}, final_step)
     if wandb_run is not None:
         steady = step_times[len(step_times) // 10:] or step_times
         wandb_run.summary["final_val_loss"] = val_loss
@@ -479,6 +554,13 @@ def main():
         # Training time without evaluation and startup, and the end-of-training loss.
         wandb_run.summary["train_hours"] = sum(step_times) * args.log_interval / 3600
         wandb_run.summary["final_train_loss"] = float(np.mean(train_losses[-10:]))
+        wandb_run.summary["final_step"] = final_step
+        # How replication results landed over the whole run (since the last resume).
+        total = sum(repl_totals.values())
+        for k, v in repl_totals.items():
+            wandb_run.summary[f"repl_total/{k}_frac"] = v / total if total else 0.0
+        if model.replicator is not None and model.replicator.bucket_stats():
+            report_bucket_delays(model, wandb_run)
     if rank == 0:
         print(f"done  val_loss {val_loss:.4f}", flush=True)
     if args.save_dir:

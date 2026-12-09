@@ -22,7 +22,8 @@ def main():
     p.add_argument("--dataset", default="allenai/tulu-3-sft-olmo-2-mixture-0225")
     p.add_argument("--template-model", default="allenai/OLMo-2-0425-1B-SFT")
     p.add_argument("--out", required=True, help="output prefix")
-    p.add_argument("--examples", type=int, default=200_000, help="training conversations")
+    p.add_argument("--examples", type=int, default=200_000,
+                   help="training conversations; -1 for all (the last --val-examples are validation)")
     p.add_argument("--val-examples", type=int, default=2_000)
     p.add_argument("--max-tokens", type=int, default=4096, help="skip longer conversations")
     p.add_argument("--seed", type=int, default=0)
@@ -33,12 +34,12 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(args.template_model)
     ds = load_dataset(args.dataset, split="train").shuffle(seed=args.seed)
-    wanted = args.examples + args.val_examples
+    wanted = args.examples + args.val_examples if args.examples >= 0 else None
 
     def render(messages, **kwargs):
         return tok.apply_chat_template(messages, tokenize=True, **kwargs)
 
-    tokens, masks, val_start, kept, skipped = [], [], None, 0, 0
+    tokens, masks, kept, skipped = [], [], 0, 0
     for example in ds:
         if kept == wanted:
             break
@@ -64,12 +65,13 @@ def main():
         if not consistent or not mask.any():
             skipped += 1
             continue
-        if kept == args.examples:
-            val_start = sum(len(t) for t in tokens)
         tokens.append(np.asarray(ids, dtype=np.uint32))
         masks.append(mask)
         kept += 1
 
+    # The last val_examples conversations kept are the validation set.
+    train_examples = kept - args.val_examples
+    val_start = sum(len(t) for t in tokens[:train_examples])
     flat_tokens = np.concatenate(tokens)
     flat_mask = np.concatenate(masks)
     flat_tokens.tofile(args.out + ".bin")
@@ -77,7 +79,7 @@ def main():
     meta = {
         "dataset": args.dataset,
         "template_model": args.template_model,
-        "train_examples": args.examples,
+        "train_examples": train_examples,
         "val_examples": args.val_examples,
         "skipped": skipped,
         "tokens": int(flat_tokens.size),
