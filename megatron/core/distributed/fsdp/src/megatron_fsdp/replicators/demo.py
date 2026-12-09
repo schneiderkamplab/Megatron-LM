@@ -77,7 +77,7 @@ class DeMoBucketReplicator(BucketReplicator):
         self._pending: Dict[
             int, Tuple[dist.Work, dist.Work, list, list, torch.Tensor, int]
         ] = {}
-        self._stats = {"fresh": 0, "late": 0, "dropped": 0}
+        self._stats = {"fresh": 0, "late_1": 0, "dropped": 0}
 
     def pre_step(self) -> None:
         pass
@@ -92,7 +92,7 @@ class DeMoBucketReplicator(BucketReplicator):
         return True
 
     def pop_stats(self) -> Dict[str, int]:
-        stats, self._stats = self._stats, {"fresh": 0, "late": 0, "dropped": 0}
+        stats, self._stats = self._stats, {"fresh": 0, "late_1": 0, "dropped": 0}
         return stats
 
     def _decode_pending(self, bucket_id: int, target: Optional[torch.Tensor] = None) -> None:
@@ -137,7 +137,7 @@ class DeMoBucketReplicator(BucketReplicator):
                 idx_handle, val_handle = self._pending[bucket_id][:2]
                 if idx_handle.is_completed() and val_handle.is_completed():
                     self._decode_pending(bucket_id, get_buffer_fn(bucket_id))
-                    self._stats["fresh"] += 1
+                    self._count_result(bucket_id, "fresh")
                 else:
                     still_pending.append(bucket_id)
             remaining = still_pending
@@ -181,7 +181,7 @@ class DeMoBucketReplicator(BucketReplicator):
                     grad.zero_()
                     if bucket_id in self._pending:
                         self._decode_pending(bucket_id, grad)
-                        self._stats["late"] += 1
+                        self._count_result(bucket_id, "late_1")
 
                 # DCT encode the delta
                 encoded = self._transform.encode(bucket_id, delta)

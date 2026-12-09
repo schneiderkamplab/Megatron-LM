@@ -120,10 +120,23 @@ class BucketReplicator(ABC):
         pass
 
     def pop_stats(self) -> Dict[str, int]:
-        """Counts of replication results applied since the last call: "fresh"
-        (in the step they were sent), "late" (in a later step) and "dropped".
-        Empty for replicators that apply every result immediately."""
+        """Counts of replication results since the last call, by delay: "fresh"
+        (applied in the step they were sent), "late_k" (applied k steps later)
+        and "dropped" (arrived too late to apply). Empty for replicators that
+        apply every result immediately."""
         return {}
+
+    def _count_result(self, bucket_id: int, kind: str) -> None:
+        """Count a replication result of a bucket for pop_stats() and bucket_stats()."""
+        self._stats[kind] += 1
+        if not hasattr(self, "_bucket_stats"):
+            self._bucket_stats: Dict[int, Dict[str, int]] = {}
+        per_bucket = self._bucket_stats.setdefault(bucket_id, {})
+        per_bucket[kind] = per_bucket.get(kind, 0) + 1
+
+    def bucket_stats(self) -> Dict[int, Dict[str, int]]:
+        """The pop_stats() counts per bucket, accumulated since init."""
+        return getattr(self, "_bucket_stats", {})
 
     def finalize_step(
         self,

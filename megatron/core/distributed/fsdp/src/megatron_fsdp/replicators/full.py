@@ -32,7 +32,7 @@ class FullBucketReplicator(BucketReplicator):
         self._process_group: Optional[dist.ProcessGroup] = None
         self._world_size: int = 1
         self._pending: Dict[int, Tuple[dist.Work, torch.Tensor]] = {}
-        self._stats = {"fresh": 0, "late": 0, "dropped": 0}
+        self._stats = {"fresh": 0, "late_1": 0, "dropped": 0}
 
     def init(
         self,
@@ -56,7 +56,7 @@ class FullBucketReplicator(BucketReplicator):
         return bucket_id in self._pending
 
     def pop_stats(self) -> Dict[str, int]:
-        stats, self._stats = self._stats, {"fresh": 0, "late": 0, "dropped": 0}
+        stats, self._stats = self._stats, {"fresh": 0, "late_1": 0, "dropped": 0}
         return stats
 
     def finalize_step(
@@ -85,7 +85,7 @@ class FullBucketReplicator(BucketReplicator):
                     handle.wait()  # Orders the current stream after the collective.
                     del self._pending[bucket_id]
                     get_buffer_fn(bucket_id).add_(comm_buffer)
-                    self._stats["fresh"] += 1
+                    self._count_result(bucket_id, "fresh")
                 else:
                     still_pending.append(bucket_id)
             remaining = still_pending
@@ -125,7 +125,7 @@ class FullBucketReplicator(BucketReplicator):
                     handle, prev_buffer = self._pending.pop(bucket_id)
                     handle.wait()
                     grad.add_(prev_buffer)
-                    self._stats["late"] += 1
+                    self._count_result(bucket_id, "late_1")
 
                 handle = dist.all_reduce(
                     comm_buffer,

@@ -93,7 +93,7 @@ class RandomBucketReplicator(BucketReplicator):
         self._pending: Dict[int, Deque[Tuple[int, dist.Work, torch.Tensor]]] = {
             bucket_id: deque() for bucket_id in bucket_sizes
         }
-        self._stats = {"fresh": 0, "late": 0, "dropped": 0}
+        self._stats = self._empty_stats()
 
     def pre_step(self) -> None:
         pass
@@ -104,8 +104,14 @@ class RandomBucketReplicator(BucketReplicator):
     def wait_pending(self, bucket_id: int) -> bool:
         return len(self._pending.get(bucket_id, ())) > 0
 
+    def _empty_stats(self) -> Dict[str, int]:
+        # Results by delay: "fresh" (applied in the step they were sent),
+        # "late_k" (applied k steps later) and "dropped" (arrived too late).
+        return {"fresh": 0, **{f"late_{k}": 0 for k in range(1, self.max_delay + 1)},
+                "dropped": 0}
+
     def pop_stats(self) -> Dict[str, int]:
-        stats, self._stats = self._stats, {"fresh": 0, "late": 0, "dropped": 0}
+        stats, self._stats = self._stats, self._empty_stats()
         return stats
 
     def state_dict(self) -> Dict[str, object]:
@@ -160,19 +166,20 @@ class RandomBucketReplicator(BucketReplicator):
 
     def _apply_result(
         self, bucket_id: int, step: int, payload: torch.Tensor, grad: torch.Tensor,
-        kind: str = "late",
+        delay: int,
     ) -> None:
         """Scatter-add a completed result into grad, if its indices are still known.
 
-        `kind` ("fresh" or "late") is only counted for pop_stats(); a result whose
-        step tag mismatches is zeroed on device and still counted as applied.
+        `delay` (steps between sending and applying) is only counted for
+        pop_stats(); a result whose step tag mismatches is zeroed on device and
+        still counted as applied.
         """
         indices = self._recent_indices[bucket_id].get(step)
         if indices is None:
             # Arrived after its indices were evicted from the ring buffer: drop it.
-            self._stats["dropped"] += 1
+            self._count_result(bucket_id, "dropped")
             return
-        self._stats[kind] += 1
+        self._count_result(bucket_id, "fresh" if delay == 0 else f"late_{delay}")
         values = payload[:-_TAG_NUMEL]
         # Checked on device to avoid a host sync; a mismatch zeroes the values.
         tag_ok = (payload[-_TAG_NUMEL:] == self._encode_tag(step)).all()
@@ -199,7 +206,7 @@ class RandomBucketReplicator(BucketReplicator):
                 # blocking the host.
                 handle.wait()
             pending.popleft()
-            self._apply_result(bucket_id, sent_step, payload, grad)
+            self._apply_result(bucket_id, sent_step, payload, grad, step - sent_step)
 
     def finalize_step(
         self,
@@ -226,7 +233,11 @@ class RandomBucketReplicator(BucketReplicator):
                 while pending and pending[0][1].is_completed():
                     sent_step, handle, payload = pending.popleft()
                     handle.wait()  # Orders the current stream after the collective.
-                    self._apply_result(bucket_id, sent_step, payload, grad, "fresh")
+                    # The step that is ending is the last one this bucket sent;
+                    # an older result that only completed now is late.
+                    current_step = self._steps[bucket_id] - 1
+                    self._apply_result(bucket_id, sent_step, payload, grad,
+                                       current_step - sent_step)
                 if pending:
                     still_pending.append(bucket_id)
             remaining = still_pending
@@ -278,7 +289,7 @@ class RandomBucketReplicator(BucketReplicator):
                 )
                 if self.max_delay == 0:
                     handle.wait()
-                    self._apply_result(bucket_id, step, payload, grad, "fresh")
+                    self._apply_result(bucket_id, step, payload, grad, 0)
                 else:
                     self._pending[bucket_id].append((step, handle, payload))
 
