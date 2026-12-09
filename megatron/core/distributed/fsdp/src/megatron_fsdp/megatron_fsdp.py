@@ -414,6 +414,7 @@ class MegatronFSDP(torch.nn.Module):
                 compression_rate=getattr(self.ddp_config, 'replication_rate', 0.1),
                 seed=getattr(self.ddp_config, 'replication_seed', 42),
                 max_delay=getattr(self.ddp_config, 'replication_max_delay', 4),
+                simulated_delay=getattr(self.ddp_config, 'replication_simulated_delay', None),
             )
 
             # Determine the replication process group.

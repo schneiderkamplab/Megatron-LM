@@ -110,6 +110,7 @@ def fully_shard_model(
     replication_max_delay: int = 4,
     replication_wait_ms: Optional[float] = 0.0,
     replication_sign: bool = False,
+    replication_simulated_delay: Optional[str] = None,
 ) -> torch.nn.Module:
     """
     Fully-shard the model for Megatron-FSDP. This wraps the model in a MegatronFSDP
@@ -359,6 +360,7 @@ def fully_shard_model(
         replication_max_delay=replication_max_delay,
         replication_wait_ms=replication_wait_ms,
         replication_sign=replication_sign,
+        replication_simulated_delay=replication_simulated_delay,
     )
 
     # Create FSDPDistributedIndex.

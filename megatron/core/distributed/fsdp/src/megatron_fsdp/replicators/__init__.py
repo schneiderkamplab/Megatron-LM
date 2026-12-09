@@ -1,5 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+from typing import Optional
+
 from .base import BucketReplicator, DeltaBufferManager
 from .no_op import NoOpBucketReplicator
 
@@ -13,6 +15,7 @@ __all__ = [
     "SlicingBucketReplicator",
     "StridingBucketReplicator",
     "RandomBucketReplicator",
+    "SimulatedDelayReplicator",
     "get_replicator",
 ]
 
@@ -26,6 +29,7 @@ def get_replicator(
     compression_rate: float = 0.1,
     seed: int = 42,
     max_delay: int = 4,
+    simulated_delay: Optional[str] = None,
 ) -> BucketReplicator:
     """Factory function to create a BucketReplicator by strategy name.
 
@@ -45,10 +49,25 @@ def get_replicator(
         seed: Random seed for random replicator (default 42).
         max_delay: Steps an async random-replicator result may lag before it is
             dropped (default 4). 0 makes the full, random and demo replicators synchronous.
+        simulated_delay: Delay distribution spec (see DelayDistribution), for
+            experiments on stale updates: the replicator runs synchronously and
+            each bucket's result is applied a sampled number of steps late,
+            independently of the network. max_delay is ignored.
 
     Returns:
         A BucketReplicator instance.
     """
+    if simulated_delay:
+        if strategy not in ("full", "demo", "random"):
+            raise ValueError(f"simulated_delay needs strategy full, demo or random, not {strategy!r}")
+        from .delayed import DelayDistribution, SimulatedDelayReplicator
+
+        inner = get_replicator(
+            strategy, compression_decay=compression_decay, compression_topk=compression_topk,
+            compression_chunk=compression_chunk, compression_rate=compression_rate, seed=seed,
+            max_delay=0,
+        )
+        return SimulatedDelayReplicator(inner, DelayDistribution(simulated_delay, seed=seed))
     if strategy == "none":
         return NoOpBucketReplicator()
     elif strategy == "full":

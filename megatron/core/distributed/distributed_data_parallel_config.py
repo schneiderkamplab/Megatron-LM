@@ -225,6 +225,12 @@ class DistributedDataParallelConfig:
       rank keeps the selected indices of this many recent steps; later results are
       dropped. 0 makes the full, random and demo replicators synchronous."""
 
+    replication_simulated_delay: Optional[str] = None
+    """Experiments on stale updates: run the replicator synchronously and apply each
+      bucket's result a number of steps late drawn from this distribution, e.g.
+      'fixed:2', 'mix:0.5,0.25,0.15,0.1' or 'bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4'
+      (see replicators.delayed.DelayDistribution). None: off."""
+
     replication_wait_ms: Optional[float] = 0.0
     """Adaptive synchronization for asynchronous replicators. Once the gradients
       of a step have been computed and reduced within the node, in-flight
