@@ -11,6 +11,9 @@
 #   EXPERIMENT=sft-socket-4h  sft-socket for 4 h of training time each
 #   EXPERIMENT=delay     pretrain with simulated delays: every bucket's result is
 #                        applied a sampled number of steps late (no network effect)
+#   EXPERIMENT=delay-local  delay, but only the part from other nodes is late (the
+#                        node's own share applies at once), with each way of
+#                        combining parts that arrive in the same step
 #
 # Time-limited runs stop after the given training time (step time, without
 # evaluation and checkpointing) and schedule the learning rate over that time,
@@ -25,7 +28,7 @@
 
 set -euo pipefail
 
-EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd, ablation, sft-socket, pretrain-socket-12h, sft-socket-4h or delay}
+EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd, ablation, sft-socket, pretrain-socket-12h, sft-socket-4h, delay or delay-local}
 PARTITION=${PARTITION:-standard-g}
 MODEL=allenai/OLMo-2-1124-7B
 WANDB_ENTITY=${WANDB_ENTITY:-kuchenpferd-org}
@@ -36,7 +39,7 @@ TULU_FULL=/scratch/project_465002606/frommoge/data/tulu3_sft/tulu3_olmo2_full
 EXPORT_EXTRA=""
 
 case "$EXPERIMENT" in
-    pretrain|delay)
+    pretrain|delay|delay-local)
         NODES=2 TIME=14:00:00 SUITE=base
         BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
         ;;
@@ -158,7 +161,7 @@ if [[ "$EXPERIMENT" =~ ^(sft-socket|pretrain-socket-12h|sft-socket-4h)$ ]]; then
         "random-async$WSUFFIX|$RAND --wait-ms $WAIT_MS|async"
     )
 fi
-if [ "$EXPERIMENT" = delay ]; then
+if [ "$EXPERIMENT" = delay ] || [ "$EXPERIMENT" = delay-local ]; then
     # Stale updates without a slow network: each method replicates synchronously
     # and every bucket's result is applied a number of steps late drawn from a
     # distribution (replicators/delayed.py). full has no sign step and uses
@@ -184,7 +187,21 @@ if [ "$EXPERIMENT" = delay ]; then
         IFS="|" read -r mname mflags <<< "$method"
         for delay in "${DELAYS[@]}"; do
             IFS="|" read -r dname dspec <<< "$delay"
-            RUNS+=("$mname-$dname|$mflags --simulated-delay $dspec|simulated-delay $dname")
+            flags="$mflags --simulated-delay $dspec"
+            if [ "$EXPERIMENT" = delay ]; then
+                RUNS+=("$mname-$dname|$flags --simulated-delay-local|simulated-delay $dname")
+                continue
+            fi
+            # delay-local: the node's own share applies at once. With a fixed
+            # delay exactly one remote part arrives per step, so how parts are
+            # combined only matters for mix and bursty.
+            combines="sum"
+            [[ "$dname" == fixed* ]] || combines="sum mean norm newest"
+            for c in $combines; do
+                name="$mname-$dname"
+                [[ "$dname" == fixed* ]] || name="$name-$c"
+                RUNS+=("$name|$flags --simulated-delay-combine $c|simulated-delay $dname $c")
+            done
         done
     done
 fi

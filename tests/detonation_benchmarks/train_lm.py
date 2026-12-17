@@ -72,11 +72,20 @@ def parse_args():
                         "ms for the rest (0, the default: no waiting); negative gives the "
                         "delayed mode (every result one step late)")
     p.add_argument("--simulated-delay", default=None,
-                   help="full/demo/random: replicate synchronously but apply each bucket's "
-                        "result a number of steps late drawn from this distribution, e.g. "
+                   help="full/demo/random: replicate synchronously but apply the part of "
+                        "each bucket's result from other nodes a number of steps late, drawn "
+                        "from this distribution, e.g. "
                         "fixed:2, mix:0.5,0.25,0.15,0.1 or "
                         "bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4 (see "
                         "replicators/delayed.py); isolates stale updates from the network")
+    p.add_argument("--simulated-delay-combine", choices=("sum", "mean", "norm", "newest"),
+                   default="sum",
+                   help="with --simulated-delay: how remote parts arriving in the same step "
+                        "are combined (mean and newest per entry; norm scales the sum to "
+                        "the parts' mean norm)")
+    p.add_argument("--simulated-delay-local", action="store_true",
+                   help="with --simulated-delay: delay the node's own share too, not only "
+                        "what comes from other nodes (the first delay experiments)")
     p.add_argument("--profile-steps", type=int, nargs=2, default=None, metavar=("START", "STOP"),
                    help="on rank 0, record communication bytes and a profiler trace for "
                         "steps [START, STOP) and write a summary to --profile-dir")
@@ -390,6 +399,8 @@ def main():
         replication_wait_ms=args.wait_ms if args.wait_ms >= 0 else None,
         replication_sign=args.sign,
         replication_simulated_delay=args.simulated_delay,
+        replication_simulated_delay_combine=args.simulated_delay_combine,
+        replication_simulated_delay_local=args.simulated_delay_local,
     )
 
     if args.optimizer == "adamw":
