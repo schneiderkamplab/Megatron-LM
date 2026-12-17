@@ -3242,6 +3242,9 @@ class GradReducePipeline:
 
         # Buckets replicated since the last finalize_replication() call.
         self.replicated_bucket_ids = set()
+        # Per bucket, the elements of its gradient shard that belong to no
+        # parameter (alignment padding), built on first use.
+        self._replicator_padding: Dict[int, List[Tuple[int, int]]] = {}
 
         # Init outer-DP group gradient reduction related attributes.
         dist_index = self.buffer.dist_index
@@ -3441,6 +3444,26 @@ class GradReducePipeline:
             return param_group.hsdp_gbuf
         return param_group.main_grad_buffer
 
+    def _replicator_padding_ranges(self, bucket_id: int) -> List[Tuple[int, int]]:
+        """The [start, end) ranges of the bucket's gradient shard that belong
+        to no parameter (alignment padding)."""
+        if bucket_id not in self._replicator_padding:
+            gbuf = self.get_fsdp_buffer(bucket_id)
+            items = sorted(
+                (start, end)
+                for start, end in map(gbuf._get_item_local_shard_index, gbuf.item_index_map)
+                if end > start
+            )
+            gaps, pos = [], 0
+            for start, end in items:
+                if start > pos:
+                    gaps.append((pos, start))
+                pos = max(pos, end)
+            if pos < gbuf.data.numel():
+                gaps.append((pos, gbuf.data.numel()))
+            self._replicator_padding[bucket_id] = gaps
+        return self._replicator_padding[bucket_id]
+
     def _bucket_group_gradient_reduce(
         self,
         bucket_group: List[int],
@@ -3577,6 +3600,14 @@ class GradReducePipeline:
                     return self.get_fsdp_buffer(bucket_id).data
 
                 with torch.cuda.stream(self.outer_fsdp_group_grad_reduce_stream):
+                    # Padding is never written by the backward pass and holds
+                    # leftover memory (sometimes inf or NaN). Zero it, so that
+                    # replicators that mix elements (norms, transforms) only
+                    # see parameter gradients.
+                    for bucket_id in bucket_group:
+                        grad = get_replicator_buffer(bucket_id)
+                        for start, end in self._replicator_padding_ranges(bucket_id):
+                            grad[start:end].zero_()
                     if self.replicator_grad_scale != 1.0:
                         for bucket_id in bucket_group:
                             get_replicator_buffer(bucket_id).mul_(self.replicator_grad_scale)
