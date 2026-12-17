@@ -115,6 +115,21 @@ class BucketReplicator(ABC):
         """
         pass
 
+    # Set by SimulatedDelayReplicator: the synchronous path then records this
+    # node's own share of each bucket's result, for pop_local_contribution().
+    record_local = False
+
+    def _store_local(self, bucket_id: int, local: torch.Tensor) -> None:
+        if not hasattr(self, "_local"):
+            self._local: Dict[int, torch.Tensor] = {}
+        self._local[bucket_id] = local
+
+    def pop_local_contribution(self, bucket_id: int) -> Optional[torch.Tensor]:
+        """This node's own share of the bucket's last synchronous result (the
+        result minus what came from the other nodes), if record_local is set.
+        None if nothing was recorded, e.g. on a single node."""
+        return getattr(self, "_local", {}).pop(bucket_id, None)
+
     def pre_step(self) -> None:
         """Called at the beginning of each training step, before gradient reduction."""
         pass

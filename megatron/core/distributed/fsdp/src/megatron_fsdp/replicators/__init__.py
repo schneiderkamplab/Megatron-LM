@@ -30,6 +30,8 @@ def get_replicator(
     seed: int = 42,
     max_delay: int = 4,
     simulated_delay: Optional[str] = None,
+    simulated_delay_combine: str = "sum",
+    simulated_delay_local: bool = False,
 ) -> BucketReplicator:
     """Factory function to create a BucketReplicator by strategy name.
 
@@ -51,8 +53,12 @@ def get_replicator(
             dropped (default 4). 0 makes the full, random and demo replicators synchronous.
         simulated_delay: Delay distribution spec (see DelayDistribution), for
             experiments on stale updates: the replicator runs synchronously and
-            each bucket's result is applied a sampled number of steps late,
-            independently of the network. max_delay is ignored.
+            the part of each bucket's result from other nodes is applied a
+            sampled number of steps late, independently of the network.
+            max_delay is ignored.
+        simulated_delay_combine: How remote parts arriving in the same step
+            are combined: "sum", "mean", "norm" or "newest".
+        simulated_delay_local: Delay the node's own share too.
 
     Returns:
         A BucketReplicator instance.
@@ -67,7 +73,10 @@ def get_replicator(
             compression_chunk=compression_chunk, compression_rate=compression_rate, seed=seed,
             max_delay=0,
         )
-        return SimulatedDelayReplicator(inner, DelayDistribution(simulated_delay, seed=seed))
+        return SimulatedDelayReplicator(
+            inner, DelayDistribution(simulated_delay, seed=seed),
+            combine=simulated_delay_combine, delay_local=simulated_delay_local,
+        )
     if strategy == "none":
         return NoOpBucketReplicator()
     elif strategy == "full":

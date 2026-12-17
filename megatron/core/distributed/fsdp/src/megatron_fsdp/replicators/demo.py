@@ -219,6 +219,16 @@ class DeMoBucketReplicator(BucketReplicator):
                         numel, self._device, self._dtype,
                     )
                     grad.copy_(self._transform.decode(bucket_id, averaged))
+                    if self.record_local:
+                        # Each coefficient is averaged over the nodes that
+                        # selected it, so this node's share of a coefficient
+                        # is its value divided by that count.
+                        count = torch.zeros_like(decompressed)
+                        for idx in idx_gather_buf:
+                            count.scatter_add_(0, idx.to(torch.int64),
+                                               torch.ones_like(sparse_val, dtype=count.dtype))
+                        local_coeffs = decompressed / count.clamp(min=1)
+                        self._store_local(bucket_id, self._transform.decode(bucket_id, local_coeffs))
                     continue
                 idx_handle = dist.all_gather(
                     idx_gather_buf, sparse_idx,

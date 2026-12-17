@@ -226,10 +226,21 @@ class DistributedDataParallelConfig:
       dropped. 0 makes the full, random and demo replicators synchronous."""
 
     replication_simulated_delay: Optional[str] = None
-    """Experiments on stale updates: run the replicator synchronously and apply each
-      bucket's result a number of steps late drawn from this distribution, e.g.
-      'fixed:2', 'mix:0.5,0.25,0.15,0.1' or 'bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4'
-      (see replicators.delayed.DelayDistribution). None: off."""
+    """Experiments on stale updates: run the replicator synchronously and apply the part
+      of each bucket's result that comes from other nodes a number of steps late, drawn
+      from this distribution, e.g. 'fixed:2', 'mix:0.5,0.25,0.15,0.1' or
+      'bursty:0.1,0.15:0.95,0.05:0.1,0.2,0.3,0.4' (see
+      replicators.delayed.DelayDistribution). The node's own share applies at once.
+      None: off."""
+
+    replication_simulated_delay_combine: str = "sum"
+    """How remote parts arriving in the same step are combined under
+      replication_simulated_delay: 'sum', 'mean' (per entry), 'norm' (sum scaled to the
+      parts' mean norm) or 'newest' (per entry; older parts discarded)."""
+
+    replication_simulated_delay_local: bool = False
+    """Under replication_simulated_delay, delay the node's own share too (the whole
+      result), as in the first simulated-delay experiments."""
 
     replication_wait_ms: Optional[float] = 0.0
     """Adaptive synchronization for asynchronous replicators. Once the gradients

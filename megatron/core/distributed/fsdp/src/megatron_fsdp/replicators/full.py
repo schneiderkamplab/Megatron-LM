@@ -114,6 +114,8 @@ class FullBucketReplicator(BucketReplicator):
                     dist.all_reduce(
                         comm_buffer, op=dist.ReduceOp.AVG, group=self._process_group
                     )
+                    if self.record_local:
+                        self._store_local(bucket_id, grad / self._world_size)
                     grad.copy_(comm_buffer)
                     continue
 

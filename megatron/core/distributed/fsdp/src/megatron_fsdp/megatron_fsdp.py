@@ -415,6 +415,10 @@ class MegatronFSDP(torch.nn.Module):
                 seed=getattr(self.ddp_config, 'replication_seed', 42),
                 max_delay=getattr(self.ddp_config, 'replication_max_delay', 4),
                 simulated_delay=getattr(self.ddp_config, 'replication_simulated_delay', None),
+                simulated_delay_combine=getattr(
+                    self.ddp_config, 'replication_simulated_delay_combine', 'sum'),
+                simulated_delay_local=getattr(
+                    self.ddp_config, 'replication_simulated_delay_local', False),
             )
 
             # Determine the replication process group.

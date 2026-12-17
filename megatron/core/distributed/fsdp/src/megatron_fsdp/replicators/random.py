@@ -290,6 +290,11 @@ class RandomBucketReplicator(BucketReplicator):
                 if self.max_delay == 0:
                     handle.wait()
                     self._apply_result(bucket_id, step, payload, grad, 0)
+                    if self.record_local:
+                        # values is this node's selection, before averaging.
+                        local = torch.zeros_like(grad)
+                        local.index_add_(0, indices, (values / self._world_size).to(grad.dtype))
+                        self._store_local(bucket_id, local)
                 else:
                     self._pending[bucket_id].append((step, handle, payload))
 

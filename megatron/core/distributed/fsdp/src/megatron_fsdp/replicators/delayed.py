@@ -1,14 +1,14 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import random
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
 from .base import BucketReplicator
 
-__all__ = ["DelayDistribution", "SimulatedDelayReplicator"]
+__all__ = ["COMBINE_MODES", "DelayDistribution", "SimulatedDelayReplicator"]
 
 
 class DelayDistribution:
@@ -90,24 +90,46 @@ class DelayDistribution:
         return len(probs) - 1
 
 
+COMBINE_MODES = ("sum", "mean", "norm", "newest")
+
+
 class SimulatedDelayReplicator(BucketReplicator):
-    """Wraps a synchronous replicator and applies each bucket's result a
-    sampled number of steps late, to study the effect of stale updates
-    independently of the network.
+    """Wraps a synchronous replicator and applies the part of each bucket's
+    result that comes from the other nodes a sampled number of steps late, to
+    study the effect of stale updates independently of the network.
 
     The inner replicator exchanges every bucket synchronously, so its result is
-    in the gradient buffer when it returns. For a delay d > 0 the result is
-    moved into a queue and the buffer zeroed; results due at this step (from
-    d steps ago) are then added, so the buffer holds the sum of whatever
-    "arrives" this step, as with a real asynchronous replicator. No result is
-    dropped. The queue (at most max_delay dense buffers per bucket) is not
-    checkpointed, so results in it are lost on resume.
+    in the gradient buffer when it returns. The node's own share of it (see
+    BucketReplicator.pop_local_contribution) is applied at once; the rest, the
+    remote part, is queued for d steps. Each step the buffer holds the local
+    share plus the remote parts that "arrive" then, so a zero delay gives the
+    synchronous result. With delay_local=True the whole result is delayed
+    instead, local share included.
+
+    Remote parts arriving in the same step (possible when delays vary) are
+    combined by `combine`:
+
+    - ``sum``: added up; every part is applied once in full.
+    - ``mean``: averaged per entry, over the parts that are nonzero there
+      (they touch different entries for the random replicator).
+    - ``norm``: added up, then scaled to the mean norm of the parts.
+    - ``newest``: per entry, the most recently sent part that is nonzero
+      there; older parts are discarded there.
+
+    Nothing is dropped except by ``newest``. The queue (up to max_delay remote
+    parts per bucket) is not checkpointed, so parts in it are lost on resume.
     """
 
-    def __init__(self, inner: BucketReplicator, distribution: DelayDistribution):
+    def __init__(self, inner: BucketReplicator, distribution: DelayDistribution,
+                 combine: str = "sum", delay_local: bool = False):
+        if combine not in COMBINE_MODES:
+            raise ValueError(f"combine must be one of {COMBINE_MODES}, not {combine!r}")
         self.inner = inner
         self.distribution = distribution
+        self.combine = combine
+        self.delay_local = delay_local
         self.max_delay = distribution.max_delay
+        inner.record_local = not delay_local
 
     def init(
         self,
@@ -119,8 +141,10 @@ class SimulatedDelayReplicator(BucketReplicator):
     ) -> None:
         self.inner.init(process_group, bucket_sizes, dtype, device, lr_provider)
         self._steps: Dict[int, int] = {bucket_id: 0 for bucket_id in bucket_sizes}
-        # bucket_id -> {step at which to apply: summed results due then}
-        self._queue: Dict[int, Dict[int, torch.Tensor]] = {b: {} for b in bucket_sizes}
+        # bucket_id -> {step at which they arrive: [(step sent, remote part), ...]}
+        self._queue: Dict[int, Dict[int, List[Tuple[int, torch.Tensor]]]] = {
+            b: {} for b in bucket_sizes
+        }
         self._stats = self._empty_stats()
 
     def _empty_stats(self) -> Dict[str, int]:
@@ -152,6 +176,30 @@ class SimulatedDelayReplicator(BucketReplicator):
         self.inner.load_state_dict(state_dict["inner"])
         self._steps = dict(state_dict["steps"])
 
+    def _combine(self, parts: List[Tuple[int, torch.Tensor]]) -> torch.Tensor:
+        """Combine the remote parts arriving in one step (oldest first); reuses
+        their storage."""
+        tensors = [t for _, t in sorted(parts, key=lambda p: p[0])]
+        if len(tensors) == 1:
+            return tensors[0]
+        if self.combine == "newest":
+            out = tensors[-1]
+            for older in reversed(tensors[:-1]):
+                out.add_(older.masked_fill_(out != 0, 0))
+            return out
+        if self.combine == "mean":
+            count = sum((t != 0).to(t.dtype) for t in tensors)
+        elif self.combine == "norm":
+            target = torch.stack([t.norm() for t in tensors]).mean()
+        out = tensors[0]
+        for t in tensors[1:]:
+            out.add_(t)
+        if self.combine == "mean":
+            out.div_(count.clamp_(min=1))
+        elif self.combine == "norm":
+            out.mul_(target / out.norm().clamp(min=torch.finfo(out.dtype).tiny))
+        return out
+
     def replicate_bucket_group(
         self,
         bucket_group: List[int],
@@ -166,17 +214,26 @@ class SimulatedDelayReplicator(BucketReplicator):
                     continue
                 step = self._steps[bucket_id]
                 self._steps[bucket_id] = step + 1
+                local = None if self.delay_local else self.inner.pop_local_contribution(bucket_id)
+                if local is None and not self.delay_local:
+                    # Nothing came from other nodes (single node): all local.
+                    self._count_result(bucket_id, "fresh")
+                    continue
                 delay = self.distribution.sample(bucket_id, step)
                 queue = self._queue[bucket_id]
-                if delay > 0:
-                    due_step = step + delay
-                    if due_step in queue:
-                        queue[due_step].add_(grad)
-                    else:
-                        queue[due_step] = grad.clone()
-                    grad.zero_()
                 self._count_result(bucket_id, "fresh" if delay == 0 else f"late_{delay}")
-                due = queue.pop(step, None)
-                if due is not None:
-                    grad.add_(due)
+                if delay == 0 and step not in queue:
+                    # Only this step's own result arrives: keep it as it is,
+                    # rather than rebuild it as local + (result - local), whose
+                    # rounding can flip signs where the shares nearly cancel.
+                    continue
+                remote = grad.clone() if local is None else grad - local
+                queue.setdefault(step + delay, []).append((step, remote))
+                if local is None:
+                    grad.zero_()
+                else:
+                    grad.copy_(local)
+                arriving = queue.pop(step, None)
+                if arriving:
+                    grad.add_(self._combine(arriving))
             return stream.record_event()
