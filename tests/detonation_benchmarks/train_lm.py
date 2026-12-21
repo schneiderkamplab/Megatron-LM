@@ -83,6 +83,15 @@ def parse_args():
                    help="with --simulated-delay: how remote parts arriving in the same step "
                         "are combined (mean and newest per entry; norm scales the sum to "
                         "the parts' mean norm)")
+    p.add_argument("--adaptive", default=None,
+                   help="demo/random: adaptive replication spec, e.g. "
+                        "weights=learned,comm=all_gather,delays=0:0:3:0 (see "
+                        "replicators/adaptive.py): node contributions weighted by quality "
+                        "and latency, synchronous")
+    p.add_argument("--noisy-node", type=int, default=None,
+                   help="simulate a lower-quality node: on this node's ranks only a random "
+                        "--noisy-token-frac of the target tokens count in the loss")
+    p.add_argument("--noisy-token-frac", type=float, default=0.125)
     p.add_argument("--simulated-delay-local", action="store_true",
                    help="with --simulated-delay: delay the node's own share too, not only "
                         "what comes from other nodes (the first delay experiments)")
@@ -114,6 +123,10 @@ def parse_args():
         # AdamW on top of the sign and the residual momentum trains far worse
         # (7B ablation, olmo2-7b-ablation-2n-20261124).
         args.optimizer = "sgd" if args.sign and args.strategy in ("demo", "random") else "adamw"
+    if args.adaptive and args.wait_ms < 0:
+        # The weights are updated in the replicator's finalize_step, which the
+        # delayed mode (negative --wait-ms) never calls.
+        p.error("--adaptive needs --wait-ms >= 0")
     return args
 
 
@@ -401,6 +414,7 @@ def main():
         replication_simulated_delay=args.simulated_delay,
         replication_simulated_delay_combine=args.simulated_delay_combine,
         replication_simulated_delay_local=args.simulated_delay_local,
+        replication_adaptive=args.adaptive,
     )
 
     if args.optimizer == "adamw":
@@ -492,6 +506,11 @@ def main():
         for group in optimizer.param_groups:
             group["lr"] = lr
         input_ids, labels = data.train_batch(step, rank, args.micro_batch_size, args.seed)
+        if args.noisy_node is not None and rank // args.gpus_per_node == args.noisy_node:
+            # A smaller effective batch: only a random fraction of the targets count.
+            gen = torch.Generator().manual_seed(args.seed * 1_000_003 + rank * 10_007 + step)
+            labels = labels.masked_fill(
+                torch.rand(labels.shape, generator=gen) >= args.noisy_token_frac, -100)
         loss = lm_loss(model, input_ids.to(device), labels.to(device))
         loss.backward()
         optimizer.step()
@@ -517,7 +536,20 @@ def main():
             for k, v in repl_stats.items():
                 repl_totals[k] = repl_totals.get(k, 0) + v
             applied = sum(repl_stats.values())
+            adapt_metrics = {}
+            if model.replicator is not None and hasattr(model.replicator, "adaptive_log"):
+                # Node weights: this node's view, and the full matrix
+                # (receiver r, sender s) gathered across nodes.
+                adapt_metrics = model.replicator.adaptive_log()
+                mine = torch.tensor([adapt_metrics[f"adapt/w_{s}"] for s in range(num_nodes)],
+                                    device=device)
+                every = [torch.empty_like(mine) for _ in range(num_nodes)]
+                dist.all_gather(every, mine, group=mesh["dp_outer"].get_group())
+                for r, row in enumerate(every):
+                    for s, v in enumerate(row.tolist()):
+                        adapt_metrics[f"adapt/w_{r}_{s}"] = v
             log({
+                **adapt_metrics,
                 **{f"repl/{k}_frac": v / applied for k, v in repl_stats.items() if applied},
                 **({"repl/mean_delay": sum(int(k[5:]) * v for k, v in repl_stats.items()
                                            if k.startswith("late_")) / applied}

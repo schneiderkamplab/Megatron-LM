@@ -14,6 +14,8 @@
 #   EXPERIMENT=delay-local  delay, but only the part from other nodes is late (the
 #                        node's own share applies at once), with each way of
 #                        combining parts that arrive in the same step
+#   EXPERIMENT=adaptive  pretrain on 4 nodes with adaptive node weights
+#                        (replicators/adaptive.py); STAGE=1 or 2 (see below)
 #
 # Time-limited runs stop after the given training time (step time, without
 # evaluation and checkpointing) and schedule the learning rate over that time,
@@ -28,7 +30,7 @@
 
 set -euo pipefail
 
-EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd, ablation, sft-socket, pretrain-socket-12h, sft-socket-4h, delay or delay-local}
+EXPERIMENT=${EXPERIMENT:?EXPERIMENT must be pretrain, sft, socket, socket-sgd, ablation, sft-socket, pretrain-socket-12h, sft-socket-4h, delay, delay-local or adaptive}
 PARTITION=${PARTITION:-standard-g}
 MODEL=allenai/OLMo-2-1124-7B
 WANDB_ENTITY=${WANDB_ENTITY:-kuchenpferd-org}
@@ -41,6 +43,10 @@ EXPORT_EXTRA=""
 case "$EXPERIMENT" in
     pretrain|delay|delay-local)
         NODES=2 TIME=14:00:00 SUITE=base
+        BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
+        ;;
+    adaptive)
+        NODES=4 TIME=14:00:00 SUITE=base
         BASE="--model $MODEL --data $DOLMA --train-iters 10000 --lr 3e-4 --warmup-frac 0.04"
         ;;
     sft)
@@ -91,7 +97,7 @@ GROUP=${GROUP:-olmo2-7b-$EXPERIMENT-${NODES}n-$(date +%Y%m%d)}
 LOG_DIR=${LOG_DIR:-../logs/$GROUP}
 WANDB_DIR=${WANDB_DIR:-$(cd .. && pwd)/runs/$GROUP}
 CKPT_ROOT=${CKPT_ROOT:-/scratch/project_465002606/frommoge/checkpoints/$GROUP}
-BASE="$BASE --seed 0 --wandb-entity $WANDB_ENTITY --wandb-group $GROUP"
+BASE="$BASE --seed ${SEED:-0} --wandb-entity $WANDB_ENTITY --wandb-group $GROUP"
 
 # Async: results that have arrived when the step's gradients are ready on the
 # GPU apply in that step, the rest later. WAIT_MS optionally waits longer for
@@ -201,6 +207,61 @@ if [ "$EXPERIMENT" = delay ] || [ "$EXPERIMENT" = delay-local ]; then
                 name="$mname-$dname"
                 [[ "$dname" == fixed* ]] || name="$name-$c"
                 RUNS+=("$name|$flags --simulated-delay-combine $c|simulated-delay $dname $c")
+            done
+        done
+    done
+fi
+
+if [ "$EXPERIMENT" = adaptive ]; then
+    # Adaptive node weights on 4 nodes (tests/detonation_benchmarks/adaptive/).
+    # Scenarios: mixed (node 2 slow: its contributions 3 steps late; node 3
+    # noisy: loss on 1/8 of its tokens) and healthy (4 equal nodes, a control).
+    # Method/communication: demo (all_gather, per-receiver weights), random-ar
+    # (all_reduce, shared weights), random-ag (all_gather, per-receiver weights).
+    # STAGE=1: mixed, uniform and learned, with the first weighting (raw cosines,
+    # own weight learned: norm=none,self=free). STAGE=2: with the revised
+    # weighting (defaults: standardized signals, own weight fixed at 1): mixed
+    # oracle, rule-based and learned (names end in -v2), and the healthy control
+    # with uniform, rule-based and learned. Uniform weights are the same in both.
+    # STAGE=3: repeat with another seed (SEED, default 1): mixed, uniform and
+    # rule-based (revised), demo and random-ar; names end in -s<SEED>.
+    MIXED="--noisy-node 3 --noisy-token-frac 0.125"
+    METHODS=("demo|$DEMO|all_gather" "random-ar|$RAND|all_reduce" "random-ag|$RAND|all_gather")
+    case "${STAGE:?STAGE must be 1, 2 or 3}" in
+        1) SCENARIOS="mixed"; WEIGHTS="uniform learned" ;;
+        2) SCENARIOS="mixed healthy"; WEIGHTS="uniform oracle rule learned" ;;
+        3) SCENARIOS="mixed"; WEIGHTS="uniform rule"; METHODS=("${METHODS[@]:0:2}")
+           SEED=${SEED:-1}; BASE="${BASE/--seed 0 /--seed $SEED }" ;;
+        *) echo "STAGE must be 1, 2 or 3" >&2; exit 1 ;;
+    esac
+    seed_suffix=""
+    [ "${SEED:-0}" != 0 ] && seed_suffix="-s$SEED"
+    RUNS=()
+    for scenario in $SCENARIOS; do
+        for method in "${METHODS[@]}"; do
+            IFS="|" read -r mname mflags comm <<< "$method"
+            for w in $WEIGHTS; do
+                # Stage 2 reuses stage 1's mixed uniform runs.
+                [ "${STAGE}" = 2 ] && [ "$scenario" = mixed ] && [ "$w" = uniform ] && continue
+                [ "${STAGE}" = 3 ] && [ "$w" = oracle ] && continue
+                spec="weights=$w,comm=$comm"
+                suffix=""
+                if [ "$w" != uniform ]; then
+                    if [ "${STAGE}" = 1 ]; then
+                        spec="$spec,norm=none,self=free"
+                    elif [ "$scenario" = mixed ]; then
+                        suffix="-v2"
+                    fi
+                fi
+                extra=""
+                if [ "$scenario" = mixed ]; then
+                    spec="$spec,delays=0:0:3:0"
+                    [ "$w" = oracle ] && spec="$spec,bad=2:3"
+                    extra="$MIXED"
+                elif [ "$w" = oracle ]; then
+                    continue  # no bad nodes to exclude
+                fi
+                RUNS+=("$scenario-$mname-$w$suffix$seed_suffix|$mflags --adaptive $spec $extra|adaptive $scenario $w $comm")
             done
         done
     done
