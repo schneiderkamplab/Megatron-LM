@@ -32,6 +32,7 @@ def get_replicator(
     simulated_delay: Optional[str] = None,
     simulated_delay_combine: str = "sum",
     simulated_delay_local: bool = False,
+    adaptive: Optional[str] = None,
 ) -> BucketReplicator:
     """Factory function to create a BucketReplicator by strategy name.
 
@@ -59,10 +60,30 @@ def get_replicator(
         simulated_delay_combine: How remote parts arriving in the same step
             are combined: "sum", "mean", "norm" or "newest".
         simulated_delay_local: Delay the node's own share too.
+        adaptive: Adaptive-replication spec (see adaptive.AdaptiveSpec): node
+            contributions weighted by quality and latency, synchronous demo or
+            random only. max_delay is ignored.
 
     Returns:
         A BucketReplicator instance.
     """
+    if adaptive:
+        if simulated_delay:
+            raise ValueError("adaptive and simulated_delay cannot be combined")
+        from .adaptive import AdaptiveDeMoReplicator, AdaptiveRandomReplicator, AdaptiveSpec
+
+        spec = AdaptiveSpec(adaptive)
+        if strategy == "demo":
+            return AdaptiveDeMoReplicator(
+                compression_decay=compression_decay, compression_topk=compression_topk,
+                compression_chunk=compression_chunk, seed=seed, spec=spec,
+            )
+        if strategy == "random":
+            return AdaptiveRandomReplicator(
+                compression_decay=compression_decay, compression_rate=compression_rate,
+                seed=seed, spec=spec,
+            )
+        raise ValueError(f"adaptive needs strategy demo or random, not {strategy!r}")
     if simulated_delay:
         if strategy not in ("full", "demo", "random"):
             raise ValueError(f"simulated_delay needs strategy full, demo or random, not {strategy!r}")

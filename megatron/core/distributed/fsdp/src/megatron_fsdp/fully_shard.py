@@ -113,6 +113,7 @@ def fully_shard_model(
     replication_simulated_delay: Optional[str] = None,
     replication_simulated_delay_combine: str = "sum",
     replication_simulated_delay_local: bool = False,
+    replication_adaptive: Optional[str] = None,
 ) -> torch.nn.Module:
     """
     Fully-shard the model for Megatron-FSDP. This wraps the model in a MegatronFSDP
@@ -365,6 +366,7 @@ def fully_shard_model(
         replication_simulated_delay=replication_simulated_delay,
         replication_simulated_delay_combine=replication_simulated_delay_combine,
         replication_simulated_delay_local=replication_simulated_delay_local,
+        replication_adaptive=replication_adaptive,
     )
 
     # Create FSDPDistributedIndex.

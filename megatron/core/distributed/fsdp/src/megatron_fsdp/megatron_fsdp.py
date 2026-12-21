@@ -419,6 +419,7 @@ class MegatronFSDP(torch.nn.Module):
                     self.ddp_config, 'replication_simulated_delay_combine', 'sum'),
                 simulated_delay_local=getattr(
                     self.ddp_config, 'replication_simulated_delay_local', False),
+                adaptive=getattr(self.ddp_config, 'replication_adaptive', None),
             )
 
             # Determine the replication process group.

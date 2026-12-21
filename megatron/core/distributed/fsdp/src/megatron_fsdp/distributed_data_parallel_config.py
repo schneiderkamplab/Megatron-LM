@@ -191,6 +191,12 @@ class DistributedDataParallelConfig:
     """Under replication_simulated_delay, delay the node's own share too (the whole
       result), as in the first simulated-delay experiments."""
 
+    replication_adaptive: Optional[str] = None
+    """Adaptive replication (demo or random, synchronous): each node's contribution is
+      weighted by quality and latency, with the weights adapted online. A spec such as
+      'weights=learned,comm=all_gather,delays=0:0:3:0' (see
+      replicators.adaptive.AdaptiveSpec). None: off."""
+
     replication_wait_ms: Optional[float] = 0.0
     """Adaptive synchronization for asynchronous replicators. Once the gradients
       of a step have been computed and reduced within the node, in-flight
